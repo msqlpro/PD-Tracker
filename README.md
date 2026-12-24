@@ -49,6 +49,9 @@ Edge function `supabase/functions/workout-sync` takes workouts posted by an iOS 
 
 ## Changelog
 
+### 2026-12-24 (v117)
+- **Ambroxol time adjust**: the Ambroxol card now has the same "Time taken" field and Now reset as the Sinemet picker. The 3 hour and 4th dose checks use the chosen time, and a time later than now is flagged as yesterday.
+
 ### 2026-12-24 (v116)
 - **Ambroxol, 3 a day with meals**: new card at the top of the Today tab with a breakfast, lunch and evening indicator, a count out of 3 and one tap logging. A 4th dose, or one within 3 hours of the last, opens the dose form rather than logging in one tap. On/off switch in Setup (`profiles.settings.ambCfg`). Doses are ordinary `med_logs` rows and do not count toward the Sinemet target or timing. Reminder emails: the database function `ambroxol_alert` decides when one is due, at most one per meal, inside the combined hourly alert email.
 - The high protein warning on the dose form now shows only for levodopa, and the dose reminder chip always refers to the levodopa medicine.

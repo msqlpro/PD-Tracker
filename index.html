@@ -183,7 +183,7 @@ async function generateReport(period, data) {
 
 // Build version stamp — updated on every code deploy. Changes when you see
 // a new commit hash, so you can confirm the app is on the latest build.
-var BUILD_VERSION = "v116 Dec24: Ambroxol 3 a day with meals";
+var BUILD_VERSION = "v117 Dec24: Ambroxol time adjust";
 
 var TBL = { meds: "medications", logs: "med_logs", meals: "meals", ex: "exercise", sleep: "sleep", sym: "symptoms", onoff: "on_off_state", fast: "fasting", drinks: "drinks", weight: "weight", mood: "mood", bowel: "bowel", activity: "activity", tap: "tap_tests", pf: "pelvic_floor" };
 
@@ -301,16 +301,40 @@ function ambMed(meds, logs) {
   var prev = (logs || []).filter(function(l) { return isAmbroxolLog(l) && l.dose; }).sort(function(a, b) { return (b.takenAt || "").localeCompare(a.takenAt || ""); })[0];
   return Object.assign({}, m, { dose: prev ? prev.dose : "" });
 }
+// When a chosen HH:MM falls. A time later than now means yesterday, as in quickDoseLog.
+// "check" is true for a 4th dose that day, or one within 3 hours of another dose either side.
+function ambWhen(logs, hm) {
+  var d = new Date();
+  if (hm) { var a = hm.split(":"); d.setHours(+a[0], +a[1], 0, 0); }
+  var yday = d.getTime() > Date.now() + 60000;
+  if (yday) d.setDate(d.getDate() - 1);
+  var day = dateOf(d.toISOString()), all = (logs || []).filter(function(l) { return isAmbroxolLog(l) && l.takenAt; });
+  var near = all.some(function(l) { return Math.abs(new Date(l.takenAt).getTime() - d.getTime()) < AMB_GAP_MIN * 60000; });
+  return { yday: yday, day: day, check: near || all.filter(function(l) { return dateOf(l.takenAt) === day; }).length >= AMB_TARGET };
+}
 function AmbroxolCard(p) {
   var st = ambState(p.logs), done = st.n >= AMB_TARGET;
   var med = ambMed(p.meds, p.logs);
-  // A 4th dose, or one within 3 hours of the last, opens the form instead of logging in one tap.
-  var tap = function() { if (done || st.tooSoon) p.setM({ type: "dose", med: med }); else p.onQuickDose(med); };
+  // Chosen time, same controls as the Sinemet picker. null = now, and follows the clock.
+  var [pick, setPick] = useState(null);
+  var [, tick] = useState(0);
+  useEffect(function() { var t = setInterval(function() { tick(function(n) { return n + 1; }); }, 20000); return function() { clearInterval(t); }; }, []);
+  var w = ambWhen(p.logs, pick);
+  // A 4th dose, or one within 3 hours of another, opens the form instead of logging in one tap.
+  var tap = function() {
+    if (w.check) p.setM({ type: "dose", med: med, time: pick || nw(), date: w.day }); else p.onQuickDose(med, pick || undefined);
+    setPick(null);
+  };
   return (<div className="bg-white rounded-2xl p-3 mb-3 shadow-sm" data-amb="card">
-    <div className="flex items-center justify-between mb-2">
+    <div className="mb-2">
       <div><div className="text-sm font-bold text-teal-800">💊 Ambroxol · {st.n}/{AMB_TARGET}{done ? " ✓" : ""}</div><div className="text-xs text-gray-500">With meals{st.last !== null ? " · last at " + hmStr(st.last) : ""}</div></div>
-      <button onClick={tap} className={"px-4 rounded-xl text-sm font-bold " + (done || st.tooSoon ? "bg-gray-100 text-gray-600" : "bg-teal-600 text-white")} style={{ minHeight: "44px" }}>{done || st.tooSoon ? "Add dose" : "Log now"}</button>
     </div>
+    <div className="flex gap-2 items-end mb-2">
+      <label className="flex-1" style={{ minWidth: 0 }}><span className="text-xs font-medium text-gray-600">Time taken</span><input data-amb="time" type="time" value={pick || nw()} onChange={function(e) { if (e.target.value) setPick(e.target.value); }} className="mt-1 w-full px-3 border rounded-xl text-sm" style={{ height: "44px", minWidth: 0 }} /></label>
+      {pick && <button data-amb="now" onClick={function() { setPick(null); }} className="px-3 rounded-xl bg-gray-100 text-gray-600 text-sm font-medium" style={{ height: "44px" }}>Now</button>}
+      <button data-amb="log" onClick={tap} className={"px-4 rounded-xl text-sm font-bold " + (w.check ? "bg-gray-100 text-gray-600" : "bg-teal-600 text-white")} style={{ height: "44px" }}>{w.check ? "Add dose" : pick ? "Log " + pick : "Log now"}</button>
+    </div>
+    {w.yday && <div className="text-xs text-amber-800 mb-2">{pick} is later than now, so this will log as yesterday.</div>}
     <div className="grid grid-cols-3 gap-2">
       {st.slots.map(function(sl) {
         var cls = sl.dose ? "bg-teal-600 text-white" : sl.now ? "bg-amber-50 text-amber-800 border border-amber-300" : "bg-gray-100 text-gray-500";
@@ -540,8 +564,8 @@ function MedPickerMod(p) {
 
 function DoseMod(p) {
   var med = p.med, ex = p.existing, isEdit = !!ex;
-  var [time, sTime] = useState(isEdit ? ft(ex.takenAt) : nw());
-  var [date, sDate] = useState(isEdit ? dateOf(ex.takenAt) : td());
+  var [time, sTime] = useState(isEdit ? ft(ex.takenAt) : (p.time || nw()));
+  var [date, sDate] = useState(isEdit ? dateOf(ex.takenAt) : (p.date || td()));
   var [dose, setDose] = useState(isEdit ? (ex.dose || "") : (function() {
     // Default to "2 tablets" for Sinemet 12.5/50
     var hay = ((med.name || "") + " " + (med.dose || "")).replace(/\s+/g, "");
@@ -5279,7 +5303,7 @@ function App() {
     {showQuickSym && <QuickSymPanel onClose={function() { setShowQuickSym(false); }} onSave={function(item) { aSym(item); setShowQuickSym(false); }} />}
     {followUp && <DoseFollowUpMod medName={followUp.medName} minutesAfter={followUp.minutesAfter} onDismiss={function() { setFollowUp(null); }} onSave={function(result) { var stamp = new Date().toISOString(); if (result.ooState) { aOo({ id: Date.now().toString() + "_fu_oo", state: result.ooState, loggedAt: stamp }); } if (result.eff && followUp.logId) { var existing = logs.find(function(l) { return l.id === followUp.logId; }); if (existing) { uLog(Object.assign({}, existing, { effectiveness: result.eff })); } } setFollowUp(null); if (result.tap) sModal({ type: "tap" }); }} />}
     {modal && modal.type === "medPicker" && <MedPickerMod meds={meds} onQuickLog={function(m, t) { quickDoseLog(m, t); close(); }} onSelect={function(m) { sModal({ type: (m.items && m.items.length > 0) ? "groupDose" : "dose", med: m }); }} onClose={close} />}
-    {modal && modal.type === "dose" && <DoseMod med={modal.med} companionDrink={companionDrinks[modal.med.id] || null} meals={meals} onSave={handleDoseSave} onClose={close} />}
+    {modal && modal.type === "dose" && <DoseMod time={modal.time} date={modal.date} med={modal.med} companionDrink={companionDrinks[modal.med.id] || null} meals={meals} onSave={handleDoseSave} onClose={close} />}
     {modal && modal.type === "groupDose" && <GroupDoseMod med={modal.med} companionDrink={companionDrinks[modal.med.id] || null} onSaveGroup={handleGroupDoseSave} onClose={close} />}
     {modal && modal.type === "eDose" && <DoseMod med={{ id: modal.log.medId, name: modal.log.medName, dose: modal.log.dose }} existing={modal.log} meals={meals} onSave={function(l) { uLog(l); close(); }} onDelete={handleDoseDelete} onClose={close} />}
     {modal && modal.type === "meal" && <MealMod onSave={hMs} onClose={close} prev={meals} defaultDate={modal.date} />}
