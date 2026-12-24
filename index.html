@@ -183,7 +183,7 @@ async function generateReport(period, data) {
 
 // Build version stamp — updated on every code deploy. Changes when you see
 // a new commit hash, so you can confirm the app is on the latest build.
-var BUILD_VERSION = "v115 Dec21: Back Pain added to the symptom list";
+var BUILD_VERSION = "v116 Dec24: Ambroxol 3 a day with meals";
 
 var TBL = { meds: "medications", logs: "med_logs", meals: "meals", ex: "exercise", sleep: "sleep", sym: "symptoms", onoff: "on_off_state", fast: "fasting", drinks: "drinks", weight: "weight", mood: "mood", bowel: "bowel", activity: "activity", tap: "tap_tests", pf: "pelvic_floor" };
 
@@ -276,6 +276,51 @@ function isLevodopaLog(l) {
   var id = l.medId || "";
   if (id.indexOf("supplement_stack_") === 0 || id.indexOf("magnesium_night_") === 0) return false;
   return /sinemet|levodopa|co-?careldopa|madopar|stalevo|sastravi|mucuna/i.test(l.medName || "");
+}
+// Ambroxol: 3 a day with meals. Slots are fixed parts of the day; a slot counts as
+// taken once a dose is logged inside it. Same slots and 3 hour gap as the database
+// function public.ambroxol_alert, which decides the reminder emails.
+var AMB_CFG_DEF = { on: true };
+var AMB_TARGET = 3, AMB_GAP_MIN = 180;
+var AMB_SLOTS = [{ id: "breakfast", l: "Breakfast", from: 0, to: 720 }, { id: "lunch", l: "Lunch", from: 720, to: 1020 }, { id: "evening", l: "Evening", from: 1020, to: 1440 }];
+function isAmbroxolLog(l) { return !!l && /ambroxol/i.test(l.medName || ""); }
+function ambCfgLoad() { return sb.from("profiles").select("settings").eq("id", CURRENT_UID).single().then(function(r) { return Object.assign({}, AMB_CFG_DEF, (r.data && r.data.settings && r.data.settings.ambCfg) || {}); }).catch(function() { return Object.assign({}, AMB_CFG_DEF); }); }
+async function ambCfgSave(cfg) { try { var { data, error } = await sb.from("profiles").select("settings").eq("id", CURRENT_UID).single(); if (error || !data) return; var s = data.settings || {}; s.ambCfg = cfg; await sb.from("profiles").update({ settings: s }).eq("id", CURRENT_UID); } catch(e) { console.error("Save ambCfg", e); } }
+function ambState(logs) {
+  var today = td(), now = new Date(), nowM = now.getHours() * 60 + now.getMinutes();
+  var doses = (logs || []).filter(function(l) { return isAmbroxolLog(l) && l.takenAt && dateOf(l.takenAt) === today; })
+    .map(function(l) { var d = new Date(l.takenAt); return { log: l, m: d.getHours() * 60 + d.getMinutes() }; }).sort(function(a, b) { return a.m - b.m; });
+  var slots = AMB_SLOTS.map(function(sl) { return Object.assign({}, sl, { dose: doses.filter(function(x) { return x.m >= sl.from && x.m < sl.to; })[0] || null, past: nowM >= sl.to, now: nowM >= sl.from && nowM < sl.to }); });
+  var last = doses.length ? doses[doses.length - 1].m : null;
+  return { doses: doses, n: doses.length, slots: slots, last: last, tooSoon: last !== null && nowM - last < AMB_GAP_MIN };
+}
+// The medicine record, carrying the strength from the last logged dose if none is set in Setup.
+function ambMed(meds, logs) {
+  var m = (meds || []).filter(function(x) { return /ambroxol/i.test(x.name || ""); })[0] || { id: "ambroxol", name: "Ambroxol", dose: "", times: [] };
+  if (m.dose) return m;
+  var prev = (logs || []).filter(function(l) { return isAmbroxolLog(l) && l.dose; }).sort(function(a, b) { return (b.takenAt || "").localeCompare(a.takenAt || ""); })[0];
+  return Object.assign({}, m, { dose: prev ? prev.dose : "" });
+}
+function AmbroxolCard(p) {
+  var st = ambState(p.logs), done = st.n >= AMB_TARGET;
+  var med = ambMed(p.meds, p.logs);
+  // A 4th dose, or one within 3 hours of the last, opens the form instead of logging in one tap.
+  var tap = function() { if (done || st.tooSoon) p.setM({ type: "dose", med: med }); else p.onQuickDose(med); };
+  return (<div className="bg-white rounded-2xl p-3 mb-3 shadow-sm" data-amb="card">
+    <div className="flex items-center justify-between mb-2">
+      <div><div className="text-sm font-bold text-teal-800">💊 Ambroxol · {st.n}/{AMB_TARGET}{done ? " ✓" : ""}</div><div className="text-xs text-gray-500">With meals{st.last !== null ? " · last at " + hmStr(st.last) : ""}</div></div>
+      <button onClick={tap} className={"px-4 rounded-xl text-sm font-bold " + (done || st.tooSoon ? "bg-gray-100 text-gray-600" : "bg-teal-600 text-white")} style={{ minHeight: "44px" }}>{done || st.tooSoon ? "Add dose" : "Log now"}</button>
+    </div>
+    <div className="grid grid-cols-3 gap-2">
+      {st.slots.map(function(sl) {
+        var cls = sl.dose ? "bg-teal-600 text-white" : sl.now ? "bg-amber-50 text-amber-800 border border-amber-300" : "bg-gray-100 text-gray-500";
+        return (<button key={sl.id} data-amb={sl.id} disabled={!sl.dose} onClick={function() { if (sl.dose) p.setM({ type: "eDose", log: sl.dose.log }); }} className={"rounded-xl py-2 text-center " + cls}>
+          <div className="text-xs font-bold">{sl.l}</div>
+          <div className="text-xs">{sl.dose ? "✓ " + hmStr(sl.dose.m) : sl.past ? "Not logged" : sl.now ? "To take" : "Later"}</div>
+        </button>);
+      })}
+    </div>
+  </div>);
 }
 // Meal window after a levodopa dose (same rule as the dose-alert edge function).
 // Safe to eat from 30 min after the latest dose. If another dose is due today, a
@@ -507,7 +552,7 @@ function DoseMod(p) {
   var meals = p.meals || [];
 
   var proteinWarning = (function() {
-    if (isEdit) return null;
+    if (isEdit || !isLevodopaLog({ medId: med.id, medName: med.name })) return null;
     try {
       var doseMs = new Date(date + "T" + time).getTime();
       var recent = meals.filter(function(m) {
@@ -1381,6 +1426,11 @@ function Setup(p) {
         </select>
       </div>}
       <p className="text-xs text-gray-400 mt-2">⚠️ Reminders only work while the app is open.</p>
+    </div>
+    <div className="bg-white rounded-2xl p-4 shadow-sm mb-4">
+      <h3 className="font-bold text-gray-700 mb-3">💊 Ambroxol, 3 a day with meals</h3>
+      <p className="text-xs text-gray-500 mb-3">Shows the Ambroxol card on the Today tab and sends an email if a breakfast, lunch or evening dose has not been logged. Off stops both; past doses stay in History.</p>
+      <button onClick={function() { p.setAmbCfg(Object.assign({}, p.ambCfg, { on: !(p.ambCfg && p.ambCfg.on) })); }} className={"w-full py-3 rounded-xl font-bold text-sm " + (p.ambCfg && p.ambCfg.on ? "bg-red-500 text-white" : "bg-green-600 text-white")}>{p.ambCfg && p.ambCfg.on ? "🔕 Turn Ambroxol tracking off" : "🔔 Turn Ambroxol tracking on"}</button>
     </div>
     <div className="bg-white rounded-2xl p-4 shadow-sm mb-4">
       <h3 className="font-bold text-gray-700 mb-3">🔴 Infrared Reminder</h3>
@@ -3817,7 +3867,7 @@ function QuickChips(p) {
   // Dose reminder chip: an alarm time is within +/-45 min and no dose of the
   // primary med has been logged near it yet. Tapping logs at the CURRENT time
   // (never backfilled to the scheduled time - doses can slip).
-  var primary = (p.meds || []).find(function(m) { return !(m.items && m.items.length); });
+  var primary = (p.meds || []).find(function(m) { return isLevodopaLog({ medId: m.id, medName: m.name }); }) || (p.meds || []).find(function(m) { return !(m.items && m.items.length); });
   if (primary) {
     var times = (p.alarmTimes && p.alarmTimes.length ? p.alarmTimes : (primary.times || []));
     var due = null;
@@ -3909,6 +3959,7 @@ function TodayPage(p) {
       <AppGrid meds={meds} setM={setM} oo={tO} lO={lO} onQuickOo={p.onQuickOo} onQuickSym={p.onQuickSym} onQuickWee={p.onQuickWee} weeEnabled={p.weeBtnOn} bowelEnabled={p.bowelBtnOn !== false} weeCount={todayWeeCount} onOpenExercise={p.onOpenExercise} counts={{ med_picker: { done: tLD.length, target: p.medTarget || 4 }, meal: { done: tMl.length, target: p.mealTarget || 3 } }} weightVal={wTop ? wTop.weight : null} weightGoal={p.weightGoal} weightDiff={wTop && wPrev ? (wTop.weight - wPrev.weight).toFixed(1) : null} moodEmoji={todayMoodTop ? MOOD_EMOJI[todayMoodTop.level] : null} moodLabel={todayMoodTop ? MOOD_LABELS[todayMoodTop.level] : null} />
     </div>
     <div className="px-4">
+      {p.ambCfg && p.ambCfg.on && <AmbroxolCard meds={meds} logs={logs} setM={setM} onQuickDose={p.onQuickDose} />}
       <QuickChips meds={meds} logs={logs} drinks={drinks} alarmTimes={p.alarmTimes} onQuickDose={p.onQuickDose} onRepeatDrink={p.onRepeatDrink} onWater={p.onWater} />
       {(function() {
         // Morning check-in banner: show before 12:00 if no sleep logged today
@@ -4670,6 +4721,8 @@ function App() {
   var [dark, sDark] = useState(false);
   var [exCfg, setExCfg] = useState(EX_CFG_DEF);
   var [irCfg, setIrCfgState] = useState(IR_CFG_DEF);
+  var [ambCfg, setAmbCfgState] = useState({ on: false });
+  var setAmbCfg = function(c) { setAmbCfgState(c); ambCfgSave(c); };
   var [showIrPopup, setShowIrPopup] = useState(false);
   var setIrCfg = function(c) { setIrCfgState(c); irCfgSave(c); };
   var [modal, sModal] = useState(null);
@@ -4729,6 +4782,7 @@ function App() {
       exCfgLoad().then(setExCfg);
       ld(K.bowelBtnOn, true).then(function(v) { setBowelBtnOn(v !== false); });
       irCfgLoad().then(setIrCfgState);
+      ambCfgLoad().then(setAmbCfgState);
       ld(K.tap, []).then(function(tp) { sTaps(tp || []); });
       ld(K.pf, []).then(function(x) { sPf(x || []); });
       var r = await Promise.all([ld(K.meds, []), ld(K.logs, []), ld(K.meals, []), ld(K.ex, []), ld(K.sleep, []), ld(K.sym, []), ld(K.onoff, []), ld(K.fast, []), ld(K.drinks, []), ld(K.waterTarget, 2000), ld(K.weight, []), ld(K.mood, []), ld(K.bowel, []), ld(K.darkMode, false), ld(K.activity, []), ld(K.calTarget, 2000), ld(K.protTarget, 50), ld(K.medTarget, 4), ld(K.companionDrinks, {}), ld(K.cex, []), ld(K.cact, []), ld(K.alarms, false), ld(K.alarmTimes, ["08:00","12:00","17:00","22:00"]), ld(K.ooReminderOn, false), ld(K.ooReminderInterval, 0), ld(K.bowelReminderOn, false), ld(K.bowelReminderTime, "08:30"), ld(K.weeBtnOn, true), ld(K.prdOn, true), ld(K.prdBfMax, PRD.bf), ld(K.prdLunchMax, PRD.lunch), ld(K.prdDayMax, PRD.day), ld(K.prdEveStart, PRD.eveStart), ld(K.prdEveTarget, PRD.eve), ld(K.carbTarget, 260), ld(K.fibreTarget, 30), ld(K.weightGoal, null), ld(K.mealTarget, 3)]);
@@ -4752,7 +4806,7 @@ function App() {
           if (log.medId && log.medId.indexOf("supplement_stack_") === 0) return true;
           if (log.medId && log.medId.indexOf("magnesium_night_") === 0) return true;
           var n = (log.medName || "").toLowerCase();
-          var suppWords = ["vitamin","coq","cod liver","multivitamin","magnesium","b12","methylcobalamin","creatine","omega","fish oil","supplement"];
+          var suppWords = ["vitamin","coq","cod liver","multivitamin","magnesium","b12","methylcobalamin","creatine","omega","fish oil","supplement","ambroxol"];
           for (var i = 0; i < suppWords.length; i++) { if (n.indexOf(suppWords[i]) >= 0) return true; }
           return false;
         };
@@ -5069,7 +5123,7 @@ function App() {
     if (medId && medId.indexOf("supplement_stack_") === 0) return true;
     if (medId && medId.indexOf("magnesium_night_") === 0) return true;
     var n = (medName || "").toLowerCase();
-    var suppWords = ["vitamin","coq","cod liver","multivitamin","magnesium","b12","methylcobalamin","creatine","omega","fish oil","supplement"];
+    var suppWords = ["vitamin","coq","cod liver","multivitamin","magnesium","b12","methylcobalamin","creatine","omega","fish oil","supplement","ambroxol"];
     for (var i = 0; i < suppWords.length; i++) { if (n.indexOf(suppWords[i]) >= 0) return true; }
     return false;
   };
@@ -5159,12 +5213,12 @@ function App() {
     </div>)}
     <div style={{position:"fixed",top:0,left:0,right:0,height:"env(safe-area-inset-top, 0px)",background:"#0f172a",zIndex:45}} />
     <div style={{height:"env(safe-area-inset-top, 0px)"}} />
-    {tab === "today" && <TodayPage pf={pf} taps={taps} irCfg={irCfg} onIrOpen={function() { setShowIrPopup(true); }} onOpenExercise={function() { switchTab("exercise"); window.scrollTo(0, 0); }} meds={meds} logs={logs} meals={meals} ex={ex} slp={slp} sym={sym} oo={oo} fast={fast} drinks={drinks} weight={weight} mood={mood} bowel={bowel} activity={activity} waterTarget={waterTarget} calTarget={calTarget} protTarget={protTarget} medTarget={medTarget} prdOn={prdOn} prdBfMax={prdBfMax} prdLunchMax={prdLunchMax} prdDayMax={prdDayMax} prdEveStart={prdEveStart} prdEveTarget={prdEveTarget} carbTarget={carbTarget} fibreTarget={fibreTarget} weightGoal={weightGoal} mealTarget={mealTarget} bowelReminderOn={bowelReminderOn} bowelReminderTime={bowelReminderTime} weeBtnOn={weeBtnOn} bowelBtnOn={bowelBtnOn} setM={sModal} alarmTimes={alarmTimesList} onQuickDose={quickDoseLog} onRepeatDrink={repeatDrink} onWater={quickWater} reanalyzing={reanalyzing} reProgress={reProgress} onReanalyse={reanalyseMeals} onUpdMeal={uMeal} appleHealth={appleHealth} onQuickOo={aOo} onQuickSym={function() { setShowQuickSym(true); }} onQuickWee={function() { aBowel({ id: Date.now().toString() + "_wee", type: "urine", strain: false, note: "", loggedAt: new Date().toISOString() }); }} />}
+    {tab === "today" && <TodayPage ambCfg={ambCfg} pf={pf} taps={taps} irCfg={irCfg} onIrOpen={function() { setShowIrPopup(true); }} onOpenExercise={function() { switchTab("exercise"); window.scrollTo(0, 0); }} meds={meds} logs={logs} meals={meals} ex={ex} slp={slp} sym={sym} oo={oo} fast={fast} drinks={drinks} weight={weight} mood={mood} bowel={bowel} activity={activity} waterTarget={waterTarget} calTarget={calTarget} protTarget={protTarget} medTarget={medTarget} prdOn={prdOn} prdBfMax={prdBfMax} prdLunchMax={prdLunchMax} prdDayMax={prdDayMax} prdEveStart={prdEveStart} prdEveTarget={prdEveTarget} carbTarget={carbTarget} fibreTarget={fibreTarget} weightGoal={weightGoal} mealTarget={mealTarget} bowelReminderOn={bowelReminderOn} bowelReminderTime={bowelReminderTime} weeBtnOn={weeBtnOn} bowelBtnOn={bowelBtnOn} setM={sModal} alarmTimes={alarmTimesList} onQuickDose={quickDoseLog} onRepeatDrink={repeatDrink} onWater={quickWater} reanalyzing={reanalyzing} reProgress={reProgress} onReanalyse={reanalyseMeals} onUpdMeal={uMeal} appleHealth={appleHealth} onQuickOo={aOo} onQuickSym={function() { setShowQuickSym(true); }} onQuickWee={function() { aBowel({ id: Date.now().toString() + "_wee", type: "urine", strain: false, note: "", loggedAt: new Date().toISOString() }); }} />}
     {tab === "history" && <HistoryPage pf={pf} taps={taps} logs={logs} meals={meals} ex={ex} slp={slp} sym={sym} oo={oo} fast={fast} drinks={drinks} weight={weight} mood={mood} bowel={bowel} activity={activity} setM={sModal} />}
     {tab === "exercise" && <ExercisePage ex={ex} setM={sModal} dark={dark} cfg={exCfg} setCfg={setExCfg} />}
     {tab === "insights" && <InsightsPage logs={logs} meals={meals} ex={ex} slp={slp} sym={sym} oo={oo} fast={fast} drinks={drinks} weight={weight} mood={mood} />}
     {tab === "report" && <ReportPage meds={meds} exCfg={exCfg} pf={pf} taps={taps} logs={logs} meals={meals} ex={ex} slp={slp} sym={sym} oo={oo} fast={fast} drinks={drinks} weight={weight} mood={mood} bowel={bowel} activity={activity} />}
-    {tab === "setup" && <Setup irCfg={irCfg} setIrCfg={setIrCfg} meds={meds} setMeds={sMeds} waterTarget={waterTarget} setWaterTarget={setWT} calTarget={calTarget} setCalTarget={setCT} protTarget={protTarget} setProtTarget={setPT} carbTarget={carbTarget} setCarbTarget={function(v){setCarbTarget(v); sv(K.carbTarget,v);}} fibreTarget={fibreTarget} setFibreTarget={function(v){setFibreTarget(v); sv(K.fibreTarget,v);}} weightGoal={weightGoal} setWeightGoal={function(v){setWeightGoal(v); sv(K.weightGoal,v);}} mealTarget={mealTarget} setMealTarget={function(v){setMealTarget(v); sv(K.mealTarget,v);}} medTarget={medTarget} setMedTarget={setMT} dark={dark} toggleDark={toggleDark} companionDrinks={companionDrinks} setCompanionDrinks={setCompanionDrinks} cexList={cexList} setCexList={function(v) { setCexList(v); sv(K.cex, v); }} cactList={cactList} setCactList={function(v) { setCactList(v); sv(K.cact, v); }} alarmsOn={alarmsOn} setAlarmsOn={function(v) { setAlarmsOn(v); sv(K.alarms, v); }} alarmTimesList={alarmTimesList} setAlarmTimesList={function(v) { setAlarmTimesList(v); sv(K.alarmTimes, v); }} ooReminderOn={ooReminderOn} setOoReminderOn={function(v) { setOoReminderOn(v); sv(K.ooReminderOn, v); }} ooReminderInterval={ooReminderInterval} setOoReminderInterval={function(v) { setOoReminderInterval(v); sv(K.ooReminderInterval, v); }} bowelReminderOn={bowelReminderOn} setBowelReminderOn={function(v) { setBowelReminderOn(v); sv(K.bowelReminderOn, v); }} bowelReminderTime={bowelReminderTime} setBowelReminderTime={function(v) { setBowelReminderTime(v); sv(K.bowelReminderTime, v); }} weeBtnOn={weeBtnOn} setWeeBtnOn={function(v) { setWeeBtnOn(v); sv(K.weeBtnOn, v); }} bowelBtnOn={bowelBtnOn} setBowelBtnOn={function(v) { setBowelBtnOn(v); sv(K.bowelBtnOn, v); }} prdOn={prdOn} setPrdOn={function(v){setPrdOn(v); sv(K.prdOn,v);}} prdBfMax={prdBfMax} setPrdBfMax={function(v){setPrdBfMax(v); sv(K.prdBfMax,v);}} prdLunchMax={prdLunchMax} setPrdLunchMax={function(v){setPrdLunchMax(v); sv(K.prdLunchMax,v);}} prdDayMax={prdDayMax} setPrdDayMax={function(v){setPrdDayMax(v); sv(K.prdDayMax,v);}} prdEveTarget={prdEveTarget} setPrdEveTarget={function(v){setPrdEveTarget(v); sv(K.prdEveTarget,v);}} prdEveStart={prdEveStart} setPrdEveStart={function(v){setPrdEveStart(v); sv(K.prdEveStart,v);}} onBackfillMeals={backfillAllMeals} backfilling={backfilling} backfillProgress={backfillProgress} backfillDone={backfillDone} />}
+    {tab === "setup" && <Setup ambCfg={ambCfg} setAmbCfg={setAmbCfg} irCfg={irCfg} setIrCfg={setIrCfg} meds={meds} setMeds={sMeds} waterTarget={waterTarget} setWaterTarget={setWT} calTarget={calTarget} setCalTarget={setCT} protTarget={protTarget} setProtTarget={setPT} carbTarget={carbTarget} setCarbTarget={function(v){setCarbTarget(v); sv(K.carbTarget,v);}} fibreTarget={fibreTarget} setFibreTarget={function(v){setFibreTarget(v); sv(K.fibreTarget,v);}} weightGoal={weightGoal} setWeightGoal={function(v){setWeightGoal(v); sv(K.weightGoal,v);}} mealTarget={mealTarget} setMealTarget={function(v){setMealTarget(v); sv(K.mealTarget,v);}} medTarget={medTarget} setMedTarget={setMT} dark={dark} toggleDark={toggleDark} companionDrinks={companionDrinks} setCompanionDrinks={setCompanionDrinks} cexList={cexList} setCexList={function(v) { setCexList(v); sv(K.cex, v); }} cactList={cactList} setCactList={function(v) { setCactList(v); sv(K.cact, v); }} alarmsOn={alarmsOn} setAlarmsOn={function(v) { setAlarmsOn(v); sv(K.alarms, v); }} alarmTimesList={alarmTimesList} setAlarmTimesList={function(v) { setAlarmTimesList(v); sv(K.alarmTimes, v); }} ooReminderOn={ooReminderOn} setOoReminderOn={function(v) { setOoReminderOn(v); sv(K.ooReminderOn, v); }} ooReminderInterval={ooReminderInterval} setOoReminderInterval={function(v) { setOoReminderInterval(v); sv(K.ooReminderInterval, v); }} bowelReminderOn={bowelReminderOn} setBowelReminderOn={function(v) { setBowelReminderOn(v); sv(K.bowelReminderOn, v); }} bowelReminderTime={bowelReminderTime} setBowelReminderTime={function(v) { setBowelReminderTime(v); sv(K.bowelReminderTime, v); }} weeBtnOn={weeBtnOn} setWeeBtnOn={function(v) { setWeeBtnOn(v); sv(K.weeBtnOn, v); }} bowelBtnOn={bowelBtnOn} setBowelBtnOn={function(v) { setBowelBtnOn(v); sv(K.bowelBtnOn, v); }} prdOn={prdOn} setPrdOn={function(v){setPrdOn(v); sv(K.prdOn,v);}} prdBfMax={prdBfMax} setPrdBfMax={function(v){setPrdBfMax(v); sv(K.prdBfMax,v);}} prdLunchMax={prdLunchMax} setPrdLunchMax={function(v){setPrdLunchMax(v); sv(K.prdLunchMax,v);}} prdDayMax={prdDayMax} setPrdDayMax={function(v){setPrdDayMax(v); sv(K.prdDayMax,v);}} prdEveTarget={prdEveTarget} setPrdEveTarget={function(v){setPrdEveTarget(v); sv(K.prdEveTarget,v);}} prdEveStart={prdEveStart} setPrdEveStart={function(v){setPrdEveStart(v); sv(K.prdEveStart,v);}} onBackfillMeals={backfillAllMeals} backfilling={backfilling} backfillProgress={backfillProgress} backfillDone={backfillDone} />}
     <div className="bg-gradient-to-r from-slate-900 to-indigo-900 text-white px-4 py-2 mx-4 rounded-xl flex justify-between items-center" style={{marginTop:"-5rem",marginBottom:"10.5rem"}}>
       <div className="min-w-0"><div className="text-sm font-bold">PD Tracker <span className="text-xs font-normal text-indigo-300">☁️ Cloud</span></div><div className="text-xs text-indigo-300 font-medium">{new Date().toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" })}</div><div className="text-[10px] text-indigo-400 truncate">Build {BUILD_VERSION}</div></div>
       <button onClick={function() { window.location.href = window.location.pathname + "?u=" + Date.now(); }} aria-label="Refresh app" style={{background:"rgba(255,255,255,0.15)",border:"none",cursor:"pointer",color:"white",fontSize:"1.2rem",width:"40px",height:"40px",borderRadius:"50%",flexShrink:0,marginLeft:"8px"}}>🔄</button>
