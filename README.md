@@ -49,6 +49,9 @@ Edge function `supabase/functions/workout-sync` takes workouts posted by an iOS 
 
 ## Changelog
 
+### 2026-12-29 (v118)
+- **Doses missing from Today**: Supabase returns at most 1000 rows per request, and `med_logs` had passed that, so the newest doses were saved but not loaded. `dbLoad` now reads every table in pages of 1000.
+
 ### 2026-12-24 (v117)
 - **Ambroxol time adjust**: the Ambroxol card now has the same "Time taken" field and Now reset as the Sinemet picker. The 3 hour and 4th dose checks use the chosen time, and a time later than now is flagged as yesterday.
 
